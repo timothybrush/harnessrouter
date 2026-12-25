@@ -92,6 +92,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 import environments   # the read-only project layer a turn may name (runner/environments.py)
+import answer_end     # how each model answer of a turn ended, as the relay saw it (runner/answer_end.py)
 import reasoning      # how much a model thinks on a turn: levels and what sets them (runner/reasoning.py)
 import tracecontext   # the caller's W3C trace context: its checks and a child for the relay (#473)
 import ask_user_mcp   # the `ask_user` tool a base asks the person through, and what its arguments mean (#476)
@@ -4621,6 +4622,8 @@ class Auth(BaseModel):
     wire_api: str | None = None            # responses | chat (default responses)
     # Custom provider
     api_format: str | None = None          # "openai" | "responses" | "anthropic" (custom integration)
+    # Which provider answers behind the gateway's broker: a maker's host or nothing, and a hash (answer_end.Upstream).
+    upstream: str | None = None
     # "1" when the connection's own address is the complete request URL. Never applied here: the gateway
     # brokers such a connection (_auth_from_conn) and its broker sends each call to that address, so the
     # base a turn is given is the broker's, to which every CLI appends its resource as usual.
@@ -9106,6 +9109,46 @@ def _model_metadata_with_context_length(data: bytes) -> bytes:
     return json.dumps(doc).encode() if changed else data
 
 
+# A streamed answer names its end (chat completions, Messages, Responses), or the connection was closed before it. A
+# client may take the second for an answer that goes on, and ask again at once, for as long as the turn may run:
+# opencode 1.18 asked 843 times in 30 s of an upstream that closed early every time, each a call the provider bills.
+# So after _BROKEN_OFF_FREE such answers to one and the same question the next call waits, each time longer. Every other
+# client looked at gives up by itself after 12 at most and never waits here. An answer that calls a tool got the work on:
+# not counted. Nor is one after which the client brings something new (_brought): some servers never name an end, and an
+# agent that writes its tool calls as plain text works well on them.
+_ANSWER_END_RE = re.compile(rb'"(?:finish_reason|stop_reason)"\s*:\s*"|"type"\s*:\s*"response\.(?:completed|incomplete|failed)"')
+_ANSWER_CALL_RE = re.compile(rb'"tool_calls"\s*:\s*\[\s*\{|"type"\s*:\s*"(?:tool_use|function_call|custom_tool_call)"')
+_ANSWER_END_PATHS = ("/chat/completions", "/messages", "/responses")     # whose end is known here; no other is counted
+_BROKEN_OFF_FREE = 12
+_BROKEN_OFF_WAIT_MAX_S = 30.0
+_BROKEN_OFF_KEPT = 32         # questions counted at a time on a route (agents of one task that work side by side)
+
+
+def _broken_off_wait(in_a_row: int) -> float:
+    """How long the next call waits after so many answers in a row that broke off: 1, 2, 4 … 30 s."""
+    over = in_a_row - _BROKEN_OFF_FREE
+    return min(2.0 ** min(over, 10), _BROKEN_OFF_WAIT_MAX_S) if over >= 0 else 0.0
+
+
+def _brought(body: bytes) -> str:
+    """A fingerprint of what the client itself brings in a model call: the person's messages and the tools' results. A
+    client in the loop above adds the half answer to its history each time, and moves its cache markers, and nothing else."""
+    def bare(v):
+        if isinstance(v, dict):
+            return {k: bare(x) for k, x in v.items() if k != "cache_control"}
+        return [bare(x) for x in v] if isinstance(v, list) else v
+    try:
+        doc = json.loads(body)
+        said = doc.get("messages") or doc.get("input") or []
+        if isinstance(said, list):
+            said = [bare(m) for m in said if isinstance(m, dict)
+                    and (m.get("role") in ("user", "tool", "function") or str(m.get("type") or "").endswith("_output"))]
+        body = json.dumps(said, sort_keys=True).encode()
+    except (ValueError, AttributeError, RecursionError):
+        pass        # not a shape known here: the same only when it is the same bytes
+    return hashlib.sha256(body).hexdigest()
+
+
 def _finish_reason_in(data: bytes) -> str:
     """The last finish_reason an OpenAI-shaped answer names in these bytes ("" when none)."""
     hits = _FINISH_RE.findall(data)
@@ -9347,6 +9390,19 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
                 return found, self.path[m.end():]
         return self._upstream(), self.path
 
+    def _client_left_in(self, seconds: float) -> bool:
+        """Wait, and say whether the client hung up meanwhile: a call nobody waits for is not made."""
+        until = time.monotonic() + seconds
+        while (left := until - time.monotonic()) > 0:
+            if select.select([self.connection], [], [], left)[0]:
+                try:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        return True
+                except OSError:
+                    return True
+                time.sleep(min(left, 0.2))      # it sent something: still there
+        return False
+
     def _forward(self, body: bytes | None) -> None:
         route, path = self._route()
         if not route:
@@ -9408,6 +9464,15 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
         if flags.get("passthrough"):
             self._passthrough(base, key, tail, headers, body)
             return
+        broken_off: dict = flags.setdefault("broken_off", {})     # answers in a row that broke off, by what was asked
+        asked = body if body is not None else b""                  # as the client sent it, before any repair below
+        in_a_row = broken_off.get(_brought(asked), 0) if broken_off and body is not None else 0
+        wait = _broken_off_wait(in_a_row)
+        if wait:
+            print(f"[relay] {in_a_row} answers in a row broke off without an end; the next call waits {wait:g} s", flush=True)
+            if self._client_left_in(wait):
+                self.close_connection = True
+                return
         if (tail.split("?", 1)[0].strip("/").lower() in _LOCAL_SERVER_PROBES
                 and not _upstream_is_local_server(base)):
             data = b'{"error": {"message": "Not found", "type": "invalid_request_error"}}'
@@ -9907,6 +9972,19 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
             call_thinking: int | None = None   # ...and about thinking tokens, the last figure given
             folded: dict = {}       # what of the two is already on the route's totals (_stream_fold)
 
+            def _count_broken_off(cleanly: bool) -> None:
+                done = whole or bool(_ANSWER_END_RE.search(pending) or _ANSWER_CALL_RE.search(pending))
+                if not done:
+                    what = _brought(asked)
+                    broken_off[what] = broken_off.pop(what, 0) + 1
+                    while len(broken_off) > _BROKEN_OFF_KEPT:
+                        broken_off.pop(next(iter(broken_off)), None)
+                elif broken_off:
+                    broken_off.pop(_brought(asked), None)
+                if answer is not None:
+                    answer.line(pending.strip())
+                answer_end.keep(flags, answer, upstream, cleanly)
+
             def _stopped(why: str) -> None:
                 # The answer began and then stopped: the provider went silent past the socket's
                 # timeout, dropped the connection mid-stream, or kept the socket warm and sent no
@@ -9925,6 +10003,7 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
                     ev = "data: " + json.dumps({"error": {
                         "message": msg, "type": "upstream_unavailable",
                         "code": "upstream_unavailable"}}) + "\n\n"
+                _count_broken_off(cleanly=False)
                 call_usage.update(_usage_in_sse_line(pending.strip()))
                 _stream_fold(flags, call_usage, call_thinking, folded)
                 try:
@@ -9939,6 +10018,9 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
             # an aggregator trickles comment lines (": OPENROUTER PROCESSING") for as long as its own
             # upstream says nothing, so the socket never goes quiet and its timeout never fires.
             last_event = time.monotonic()
+            answer = answer_end.begin(tail)
+            upstream = answer_end.Upstream(base, key, _body_model)
+            whole = not tail.split("?", 1)[0].endswith(_ANSWER_END_PATHS)     # the answer named its end, or called a tool
             while True:
                 try:
                     # read1: what has arrived, as it arrives. `read(4096)` on an HTTP response waits
@@ -9984,6 +10066,9 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
                     if out_lines is not None:
                         out_lines.append(_rewrite_stream_line(line, flags, line_state) + b"\n")
                     line = line.strip()
+                    whole = whole or bool(_ANSWER_END_RE.search(line) or _ANSWER_CALL_RE.search(line))
+                    if answer is not None:
+                        answer.line(line)
                     if line and not line.startswith(b":"):
                         last_event = time.monotonic()     # an event's line; a comment is not one
                         flags["last_data"] = time.time()  # ...and the route's own note of it (_hermes_startup_hung)
@@ -10013,6 +10098,8 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
                     # open: the same silence the socket's timeout reports, by another door.
                     _stopped(f"no data for {HR_RELAY_UPSTREAM_TIMEOUT_S:g} s, only keep-alive lines")
                     return
+            # a body of a stated length that ends before it was cut, though the read says only that it is over
+            _count_broken_off(cleanly=not getattr(resp, "length", None))
             call_usage.update(_usage_in_sse_line(pending.strip()))
             seen_thinking = _thinking_in_sse_line(pending.strip())
             _stream_fold(flags, call_usage, seen_thinking if seen_thinking is not None else call_thinking, folded)
@@ -10042,6 +10129,8 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
+            if broken_off:
+                broken_off.pop(_brought(asked), None)
             self.send_response(resp.status)
             self.send_header("content-type", ctype)
             if not flags.get("served_model"):
@@ -10052,6 +10141,13 @@ class _HermesRelayHandler(http.server.BaseHTTPRequestHandler):
             if fr:
                 flags["last_finish"] = fr
             _tool_args_in_body(data, flags)
+            if body is not None and (answer := answer_end.begin(tail)) is not None and resp.status == 200:
+                try:
+                    answer.whole(json.loads(data))
+                    answer.end = answer.end or "stop"       # it came whole
+                    answer_end.keep(flags, answer)
+                except (ValueError, UnicodeDecodeError):
+                    pass
             if body is not None and b"sage" in data:
                 try:
                     whole = json.loads(data)
@@ -21230,6 +21326,17 @@ def _start_error(what: str, e: Exception) -> str:
 _NO_ANSWER = "The agent ended without an answer. Send the message again."
 
 
+_ANSWER_BROKE_OFF = "The model's answer broke off before its end. Send the message again."
+
+
+def _answer_cut(rec: dict, state: dict, result_ev: dict | None) -> str:
+    """How the answer a turn ended on was cut, though the agent ended well: "length" at the model's output limit, "broken"
+    when the provider's stream closed before the answer's end, "" when it wasn't. A spoken turn is its driver's to judge."""
+    if rec.get("backend") == "realtime":
+        return ""
+    return answer_end.last_shown(rec.get("routes") or (), str(state.get("final") or (result_ev or {}).get("result") or ""))
+
+
 def _did_nothing(rec: dict, state: dict, cwd: str) -> bool:
     """Whether a turn that ended well left nothing at all: no words, no tool call, no file. An agent whose model answers
     with nothing ends like that, exit 0 and all. A turn that worked and ended without a word did something.
@@ -21482,6 +21589,18 @@ def _run_turn_proc(turn_id: str, cmd: list[str], env: dict, cwd: str, normalize,
             _settle(result_ev)
         result_ev.update(ended)             # its usage stays: the calls were made
         rec["status"], rec["result"] = "failed", _NO_ANSWER
+    elif rec["status"] == "done" and (cut := _answer_cut(rec, state, result_ev)):
+        if result_ev is None:
+            result_ev = {"type": "result", "result": state.get("final", ""),
+                         **({"usage": _running_usage(state)} if _running_usage(state) else {})}
+            _settle(result_ev)
+        if cut == "length":
+            result_ev.update(subtype="incomplete", is_error=False, reason="max_output_tokens")
+            rec["status"] = "incomplete"
+        else:                               # what it had said is in the trace, and stays there
+            # `reason` as above: run again elsewhere, the work would be done twice and the two answers read as one
+            result_ev.update(subtype="error", is_error=True, result=_ANSWER_BROKE_OFF, reason="answer_broke_off")
+            rec["status"], rec["result"] = "failed", _ANSWER_BROKE_OFF
     rec["reason"] = str((result_ev or {}).get("reason") or "")
     # The handoff a run ended on (systemone: the state it refused or escalated on), or None; it
     # rides the status body beside the reason so the gateway can report it without the trace.
@@ -21528,7 +21647,9 @@ def _run_turn_proc(turn_id: str, cmd: list[str], env: dict, cwd: str, normalize,
             # the same statement for a turn that did fail, in the slot _failure_reason already
             # keeps for a provider's refusal.
             refusal = "the provider declined the request (finish_reason content_filter)"
-        rec["error"] = _failure_reason(refusal, str(ev_err), tail, rc)
+        # The relay saw the answer break off itself: no line the CLI printed knows better.
+        rec["error"] = (_ANSWER_BROKE_OFF if rec["result"] == _ANSWER_BROKE_OFF
+                        else _failure_reason(refusal, str(ev_err), tail, rc))
         # The harness's own account of the failure, kept whole (#504): the exception and the stack
         # frames it printed, and the tool that failed. rec["error"] stays one line for a person —
         # the spec forbids a stack trace in a message — and this rides the trace's result event.
@@ -24026,6 +24147,7 @@ def _start_turn(req: TurnReq, identifier: str = "") -> dict:
     _git_program_env(env)
     with _fs_as(fs_uid):              # the builders write the CLI's configuration into the session's tree
         auth = _adapt_custom_auth(req.auth or Auth())
+        answer_end.Upstream.behind(auth.api_key, auth.upstream)
         model = req.model or spec["default_model"]
         use_appserver = backend == "codex" and bool(req.codex_appserver)
         cmd = None
